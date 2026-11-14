@@ -1,0 +1,45 @@
+# ===== 构建产物 =====
+build/
+app/build/
+.gradle/
+*.apk
+*.aab
+*.dex
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# ===== 本机配置（含绝对路径和签名信息，绝不能提交）=====
+local.properties
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# ===== IDE =====
+.idea/
+*.iml
+*.hprof
+captures/
+.externalNativeBuild/
+.cxx/
+
+# ===== 操作系统 =====
+.DS_Store
+Thumbs.db
+
+# ===== 临时文件 =====
+*.bak
+*.bak_*
+*.tmp
+*.log
+trace.txt
+libs/
+
+# ===== 本地调试脚本（非项目代码）=====
+fix_group_table.py
+fix_order.py
+fix_rcs.py
+verify_groups.py
+
+# ===== 备份留存 =====
+*.beforePrivacy
