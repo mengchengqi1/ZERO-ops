@@ -1,5 +1,16 @@
 # ZERO-ops
 
+> **最低支持 Android 8.0（API 26）**，上限为 Android 14（targetSdk 34）。低于 8.0 的系统会直接拒绝安装。全架构通用（纯 dex，无 native 库，32/64 位均可装）。
+
+**直接下载 APK：** 前往 [Releases](https://github.com/mengchengqi1/ZERO-ops/releases) 下载 ZERO-ops-v1.5.apk 安装即可。
+
+| 项目 | 值 |
+| --- | --- |
+| 体积 | 3.52 MB（release，已混淆＋资源裁剪） |
+| 签名 | v2 + v3，RSA 4096 |
+| 证书 SHA-256 | a5c7beaefd035f838d5372409fd77b191431349c72a482725edde3818edd67cd |
+| 版本 | versionName 1.5 / versionCode 6 |
+
 **把安卓 AppOps 里 3000+ 条权限项，全部翻译成人话。**
 
 安卓的权限不止「相机」和「位置」两项。系统底层有一个叫 **AppOps** 的机制，它记录每一次敏感调用：读剪贴板、后台定位、读传感器、发通知、静默安装。但普通用户看不到它——系统设置只暴露约 20 项，名字还全是 `OPSTR_READ_CLIPBOARD` 这种常量。于是出现了一个荒诞局面：你被要求授权，却不知道授权了什么。
