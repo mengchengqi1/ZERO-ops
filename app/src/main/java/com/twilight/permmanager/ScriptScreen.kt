@@ -64,7 +64,8 @@ internal fun ScriptScreen(act: MainActivity) {
 
     if (loading) { Loading("正在读取脚本…"); return }
 
-    val ready = ShellExecutor.isAvailable() && ShellExecutor.isGranted()
+    // 三通道门禁：Root / Shizuku / Adb 任一可用即视为可执行脚本。
+    val ready = ShellExecutor.canExec()
 
     Column(Modifier.fillMaxSize()) {
 

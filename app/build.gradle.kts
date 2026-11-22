@@ -1,6 +1,22 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// ---- EggFw 辅助程序构建链（tools/EggFw.java -> assets/egg_fw.dex） ----
+// 该 asset 在 v1.5 APK 内存在但源码仓库缺失，故由 Gradle 从 tools/EggFw.java 重建，
+// 保证源码与二进制不再脱节。详见 tools/eggfw.gradle.kts。
+apply(from = rootProject.file("tools/eggfw.gradle.kts"))
+
+// ---- release 签名配置 ----
+// 口令存放在根目录 keystore.properties（已加入 .gitignore，绝不入库）
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -11,14 +27,30 @@ android {
         applicationId = "com.twilight.permmanager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 20
+        versionName = "2.0.0"
+    }
+
+    signingConfigs {
+        create("release") {
+            if (keystorePropsFile.exists()) {
+                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("release")
+        }
+        debug {
+            // debug 也使用同一签名，避免调试包与发布包不兼容
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

@@ -101,7 +101,8 @@ class ScriptService : Service() {
     /** 遍历定时脚本，按 intervalMinutes / dailyAt 判断本次是否到期。 */
     private suspend fun runDueScheduled() {
         val app = applicationContext
-        if (!ShellExecutor.isAvailable() || !ShellExecutor.isGranted()) return
+        // 三通道门禁：Root / Shizuku / Adb 任一可用即可跑脚本。
+        if (!ShellExecutor.canExec()) return
 
         val now = System.currentTimeMillis()
         for (s in ScriptStore.load(app)) {

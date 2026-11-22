@@ -32,6 +32,8 @@ Thumbs.db
 *.bak_*
 *.tmp
 *.log
+*.orig
+*.rej
 trace.txt
 libs/
 
@@ -43,3 +45,25 @@ verify_groups.py
 
 # ===== 备份留存 =====
 *.beforePrivacy
+# 本地备份文件与目录（含用户真实数据 / 加密备份，绝不提交）
+backups/
+*.zops
+*.EGGBK1
+*.EGGBK2
+
+# 本地工具脚本（一次性排查用，非项目代码）
+tools/gh_state.py
+tools/gh_via_proxy.py
+tools/fix_koushuo.py
+tools/out/
+
+# 本机 aapt2 运行环境适配（仅本设备有效）
+tools/aapt2-bin/
+tools/aapt2-qemu.sh
+.ghtoken
+
+# ===== Python 编译产物（含口令拼接折叠风险，绝不提交）=====
+__pycache__/
+*.pyc
+*.pyo
+.ghtoken

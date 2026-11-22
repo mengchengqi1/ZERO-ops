@@ -109,7 +109,8 @@ internal fun OverviewScreen(act: MainActivity, visible: Boolean = true) {
     LaunchedEffect(visible) {
         if (visible) {
             shizukuReady = runCatching {
-                ShellExecutor.isAvailable() && ShellExecutor.isGranted()
+                // 三通道语义：Root 设备上 Shizuku 永远不 granted，但命令照样能跑。
+                ShellExecutor.canExec()
             }.getOrDefault(false)
         }
     }

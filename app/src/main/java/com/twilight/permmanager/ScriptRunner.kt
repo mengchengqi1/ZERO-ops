@@ -70,8 +70,9 @@ object ScriptRunner {
 
         // 通道未就绪时不当作「脚本失败」，明确区分开：
         // 前者是环境问题，后者是脚本自身写错了，用户处理方式完全不同。
-        if (!ShellExecutor.isAvailable() || !ShellExecutor.isGranted()) {
-            val msg = "Shizuku 未就绪或未授权，本次未执行"
+        // 判定用 canExec()：Root 设备上 Shizuku 恒不 granted，但脚本能跑。
+        if (!ShellExecutor.canExec()) {
+            val msg = "无可用提权通道（Root / Shizuku / Adb 均不可用），本次未执行"
             ScriptStore.recordRun(app, script.id, -1, msg)
             return RunResult(script.id, script.name, false, -1, msg)
         }
@@ -110,7 +111,7 @@ object ScriptRunner {
         var done = 0
         for (s in due) {
             val rb = s.restoreBody?.trim().orEmpty()
-            if (rb.isNotEmpty() && ShellExecutor.isAvailable() && ShellExecutor.isGranted()) {
+            if (rb.isNotEmpty() && ShellExecutor.canExec()) {
                 runCatching { ShellExecutor.exec(rb) }
             }
             // 无论恢复命令是否成功都清标记，否则会因为一条写错的恢复命令

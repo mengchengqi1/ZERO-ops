@@ -110,9 +110,10 @@ fun PrivacyGate(onAccept: () -> Unit) {
                 )
                 PolicySection(
                     "六、备份加密",
-                    "备份文件使用系统硬件密钥库（AndroidKeyStore）派生的 AES-GCM 密钥加密，" +
-                        "密钥只存在于本机安全硬件中、不可导出。因此备份无法在其他设备或其他应用上解密，" +
-                        "这也是备份文件不能被第三方读取的原因。"
+                    "备份文件使用您自行设置的口令加密：口令经 PBKDF2-HMAC-SHA256（12 万次迭代 + 随机盐）派生 AES-256 密钥，" +
+                        "再用 AES-GCM 加密数据并附带完整性校验标签。密钥不保存在任何地方，不上传任何服务器，" +
+                        "仅在导出与导入时在本机内存中短暂存在。因此备份可以在重装应用、更换设备后用同一口令恢复；" +
+                        "反之，没有口令的人（包括我们）无法解开您的备份。请妥善保管口令，遗忘后备份将无法恢复。"
                 )
                 PolicySection(
                     "七、您的权利",
@@ -200,6 +201,8 @@ fun MineScreen(act: MainActivity, scope: kotlinx.coroutines.CoroutineScope) {
     var showReport by remember { mutableStateOf(false) }
     // 使用历史列表，进入子页或写历史后刷新。
     var usage by remember { mutableStateOf<List<Account.UsageEvent>>(emptyList()) }
+    // 备份/恢复口令输入框：null=关闭，否则表示当前要做的动作。
+    var passDialog by remember { mutableStateOf<PassMode?>(null) }
 
     fun refreshAccount() {
         points = Account.points(act)
@@ -461,26 +464,26 @@ fun MineScreen(act: MainActivity, scope: kotlinx.coroutines.CoroutineScope) {
         /* ---------- 5. 数据区：备份 / 恢复 ---------- */
         item { SectionTitle("数据") }
         item {
-            RowBox(Modifier.clickable { act.requestBackupCreate() }) {
+            RowBox(Modifier.clickable { passDialog = PassMode.CREATE }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Backup, contentDescription = null, tint = c.accent, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text("备份", color = c.fg, fontSize = 14.sp)
-                        Text("加密保存到您选择的位置", color = c.dim, fontSize = 11.sp)
+                        Text("用口令加密后保存到您选择的位置", color = c.dim, fontSize = 11.sp)
                     }
                     Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = c.dim, modifier = Modifier.size(18.dp))
                 }
             }
         }
         item {
-            RowBox(Modifier.clickable { act.requestBackupOpen() }) {
+            RowBox(Modifier.clickable { passDialog = PassMode.RESTORE }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Restore, contentDescription = null, tint = c.accent, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text("恢复", color = c.fg, fontSize = 14.sp)
-                        Text("从本机加密备份还原数据", color = c.dim, fontSize = 11.sp)
+                        Text("用口令解密并还原备份数据", color = c.dim, fontSize = 11.sp)
                     }
                     Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = c.dim, modifier = Modifier.size(18.dp))
                 }
@@ -565,6 +568,106 @@ fun MineScreen(act: MainActivity, scope: kotlinx.coroutines.CoroutineScope) {
     if (showReport) {
         ReportDialog(onDismiss = { showReport = false })
     }
+
+    // 备份/恢复口令输入：先收口令，再拉起系统文件选择器。
+    passDialog?.let { mode ->
+        BackupPassDialog(
+            mode = mode,
+            onDismiss = { passDialog = null },
+            onConfirm = { pass ->
+                passDialog = null
+                when (mode) {
+                    PassMode.CREATE -> act.requestBackupCreate(pass)
+                    PassMode.RESTORE -> act.requestBackupOpen(pass)
+                }
+            }
+        )
+    }
+}
+
+/* ============================ 备份 / 恢复口令弹窗 ============================ */
+
+/** 口令输入框的用途。 */
+enum class PassMode { CREATE, RESTORE }
+
+/**
+ * 备份/恢复口令输入弹窗。
+ *
+ * 为什么在应用内收口令，而不是用系统弹窗：口令要在拉起 SAF 之前就确定，
+ * 而 SAF 是另一个 Activity，回调时机不可控；若在 onActivityResult 里再弹，
+ * 用户切回来会看到界面卡住。这里先用 Compose 弹窗收齐口令，再一次性拉起选择器。
+ */
+@Composable
+private fun BackupPassDialog(
+    mode: PassMode,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    val c = LocalEggColors.current
+    var pass by remember { mutableStateOf("") }
+    var pass2 by remember { mutableStateOf("") }
+    var visible by remember { mutableStateOf(false) }
+    val isCreate = mode == PassMode.CREATE
+    val tooShort = pass.length < Backup.MIN_PASS_LEN
+    val mismatch = isCreate && pass2 != pass
+    val ok = !tooShort && !mismatch
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isCreate) "设置备份口令" else "输入备份口令", color = c.fg) },
+        text = {
+            Column {
+                Text(
+                    if (isCreate)
+                        "口令用于加密备份文件。请牢记：忘记口令后，备份将无法恢复，我们也无法帮你找回。"
+                    else
+                        "请输入该备份文件加密时使用的口令。若是旧版备份，口令留空直接确认即可。",
+                    color = c.dim, fontSize = 12.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = pass,
+                    onValueChange = { pass = it },
+                    label = { Text("口令") },
+                    singleLine = true,
+                    visualTransformation = if (visible)
+                        androidx.compose.ui.text.input.VisualTransformation.None
+                    else androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { visible = !visible }) {
+                            Text(if (visible) "隐藏" else "显示", fontSize = 11.sp)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (isCreate) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = pass2,
+                        onValueChange = { pass2 = it },
+                        label = { Text("再输一次") },
+                        singleLine = true,
+                        isError = mismatch,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (mismatch) {
+                        Text("两次输入不一致", color = c.red, fontSize = 11.sp)
+                    }
+                    if (tooShort && pass.isNotEmpty()) {
+                        Text("口令至少 ${Backup.MIN_PASS_LEN} 位", color = c.red, fontSize = 11.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = ok,
+                onClick = { onConfirm(pass) }
+            ) { Text(if (isCreate) "下一步：选择保存位置" else "下一步：选择备份文件") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
 }
 
 /* ============================ 「我的」页内部组件 ============================ */

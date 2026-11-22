@@ -53,6 +53,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 开启多通道委托：此后 ShellExecutor.exec 会优先用 Root / Adb，都不可用才走 Shizuku。
+        // 必须在任何命令下发之前设置，否则启动早期的探测仍会走旧的单通道逻辑。
+        ShellExecutor.appContext = applicationContext
+        ShellExecutor.delegateEnabled = true
         setupShizuku()
         setContent {
             // 主题/强调色在启动时从 SharedPreferences 读取。
@@ -183,9 +187,11 @@ class MainActivity : ComponentActivity() {
 
     // ==================== 「我的」页交互 ====================
 
-    /** 全局挂起的一次性回调，供 SAF 返回时使用。 */
+    /** 全局挂起的一次性回调，供 SAF 返回时使用。口令随回调一起保存，避免跨 Activity 丢失。 */
     private var pendingCreate: ((Uri) -> Unit)? = null
     private var pendingOpen: ((Uri) -> Unit)? = null
+    /** 本次备份/恢复用的口令（在拉起系统文件选择器之前收集）。 */
+    private var pendingPass: String = ""
 
     /** 请求码，避免与其它 startActivityForResult 冲突。 */
     private val REQ_BACKUP_CREATE = 0x6B01
@@ -274,8 +280,10 @@ class MainActivity : ComponentActivity() {
             java.io.File(d, "trace.txt").appendText(java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date()) + " " + tag + "\n")
         }
     }
-    /** 拉起系统「创建文件」页面，默认文件名由 Backup 生成。 */
-    fun requestBackupCreate() {
+    /** 拉起系统「创建文件」页面，默认文件名由 Backup 生成。口令用于加密导出。 */
+    fun requestBackupCreate(pass: String) {
+        if (pass.length < Backup.MIN_PASS_LEN) { toast("口令至少 ${Backup.MIN_PASS_LEN} 位"); return }
+        pendingPass = pass
         runCatching {
             trace("entered requestBackupCreate")
             val i = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -292,8 +300,9 @@ class MainActivity : ComponentActivity() {
         }.onFailure { toast("无法打开文件保存页面：" + (it.message ?: it.javaClass.simpleName)) }
     }
 
-    /** 拉起系统「选取文件」页面，用于恢复。 */
-    fun requestBackupOpen() {
+    /** 拉起系统「选取文件」页面，用于恢复。口令用于解密；旧格式可留空。 */
+    fun requestBackupOpen(pass: String) {
+        pendingPass = pass
         runCatching {
             val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -357,7 +366,7 @@ class MainActivity : ComponentActivity() {
                     val tmp = java.io.File(cacheDir, "egg_backup_tmp.bin")
                     android.util.Log.d("EGGBK", "performBackup cacheDir=" + cacheDir.absolutePath)
                     try {
-                    val res = Backup.writeTo(this@MainActivity, tmp)
+                    val res = Backup.writeTo(this@MainActivity, tmp, pendingPass)
                     android.util.Log.d("EGGBK", "writeTo returned ok=" + res.ok + " msg=" + res.message)
                     if (!res.ok) return@runCatching res
                     val tmpLen = tmp.length()
@@ -405,7 +414,12 @@ class MainActivity : ComponentActivity() {
                     contentResolver.openInputStream(uri)?.use { ins ->
                         tmp.outputStream().use { ins.copyTo(it) }
                     } ?: return@runCatching Backup.Result(false, "无法读取所选文件")
-                    val res = Backup.restoreFrom(this@MainActivity, tmp)
+                    val fmt = Backup.detectFormat(tmp)
+                    val res = when (fmt) {
+                        2 -> Backup.restoreFrom(this@MainActivity, tmp, pendingPass)
+                        1 -> Backup.restoreFromV1(this@MainActivity, tmp)
+                        else -> Backup.Result(false, "无法识别的备份文件（不是 ZERO-ops 备份）")
+                    }
                     tmp.delete()
                     if (res.ok) {
                         Account.addUsage(this@MainActivity, "恢复", "从备份文件导入账号与设置")
@@ -2251,11 +2265,22 @@ private fun ChannelScreen(act: MainActivity) {
     var cmd by remember { mutableStateOf("") }
     var wifiMsg by remember { mutableStateOf("") }
     var wifiBusy by remember { mutableStateOf(false) }
+    // 三通道探测结果 + 当前生效通道 + Root 请求结果提示
+    var states by remember { mutableStateOf(listOf<ChannelState>()) }
+    var probing by remember { mutableStateOf(true) }
+    var rootMsg by remember { mutableStateOf("") }
+    var adbMsg by remember { mutableStateOf("") }
+    var adbBusy by remember { mutableStateOf(false) }
 
-    suspend fun refresh() {
+    suspend fun refresh(force: Boolean = false) {
+        probing = true
+        if (force) ChannelRouter.invalidate()
         status = runCatching { ShizukuLauncher.statusText() }.getOrDefault("探测失败")
         servers = runCatching { ShizukuLauncher.runningServers() }.getOrDefault(emptyList())
         cmd = runCatching { ShizukuLauncher.buildActivateCommand(act) }.getOrDefault("")
+        states = runCatching { ChannelRouter.probeAll(force) }.getOrDefault(emptyList())
+        ChannelRouter.pick(force)
+        probing = false
     }
 
     LaunchedEffect(Unit) { refresh() }
@@ -2263,8 +2288,226 @@ private fun ChannelScreen(act: MainActivity) {
     val ok = status.startsWith("已连接")
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+        /* ---------- 三通道统一管理 ---------- */
         item {
-            SectionTitle("通道状态")
+            SectionTitle("提权通道（按优先级 Root > Shizuku > Adb）")
+            RowBox {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        when {
+                            probing -> "正在检测三种通道 …"
+                            ChannelRouter.active != null -> "当前生效：" + ChannelRouter.active!!
+                                .label
+                            else -> "当前无可用的提权通道"
+                        },
+                        color = if (ChannelRouter.active != null) c.green else c.orange,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "重新检测",
+                        color = c.accent,
+                        fontSize = 13.sp,
+                        modifier = Modifier.clickable {
+                            if (!probing) scope.launch { refresh(force = true) }
+                        }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "三通道等价于同一层能力封装，任选其一可用即可正常工作；" +
+                        "下方不可用的通道会置灰，避免误点到无法执行的入口。",
+                    color = c.dim,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+            }
+        }
+
+        items(states) { st ->
+            val on = st.available
+            RowBox {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        when {
+                            probing -> "…"
+                            on -> "\u25cf"
+                            else -> "\u25cb"
+                        },
+                        color = when {
+                            probing -> c.dim
+                            on -> c.green
+                            else -> c.dim
+                        },
+                        fontSize = 14.sp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            st.kind.label,
+                            color = if (on) c.fg else c.dim,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            st.detail,
+                            color = if (on) c.dim else c.dim.copy(alpha = 0.7f),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                    Text(
+                        if (on) "可用" else "不可用",
+                        color = if (on) c.green else c.dim.copy(alpha = 0.7f),
+                        fontSize = 12.sp
+                    )
+                }
+                // 各通道的操作入口：不可用时置灰且不可点击
+                Spacer(Modifier.height(8.dp))
+                when (st.kind) {
+                    ChannelKind.ROOT -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "请求 Root 授权",
+                                color = if (on) c.accent else c.dim.copy(alpha = 0.5f),
+                                fontSize = 13.sp,
+                                modifier = Modifier.clickable(enabled = on) {
+                                    scope.launch {
+                                        rootMsg = ChannelRouter.requestRoot()
+                                        refresh()
+                                    }
+                                }
+                            )
+                            if (rootMsg.isNotEmpty()) {
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    rootMsg,
+                                    color = if (rootMsg.startsWith("已获得")) c.green else c.orange,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "执行 su -c 调起 Magisk/SuperSU 授权弹窗；已安装 su 但拒绝授权时，此通道仍会判为不可用。",
+                            color = c.dim,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+
+                    ChannelKind.SHIZUKU -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "一键无线激活",
+                                color = if (!on && !wifiBusy) c.dim.copy(alpha = 0.5f) else c.accent,
+                                fontSize = 13.sp,
+                                modifier = Modifier.clickable(enabled = on && !wifiBusy) {
+                                    wifiBusy = true
+                                    wifiMsg = ""
+                                    scope.launch {
+                                        val msg = runCatching {
+                                            ShizukuLauncher.activateOverWifi(
+                                                act,
+                                                onNeedAuth = {
+                                                    act.toast("请在系统弹窗中勾选「始终允许」并点允许")
+                                                }
+                                            )
+                                        }.getOrElse { "异常：" + (it.message ?: it.toString()) }
+                                        wifiMsg = msg
+                                        wifiBusy = false
+                                        refresh()
+                                    }
+                                }
+                            )
+                            Spacer(Modifier.width(16.dp))
+                            Text(
+                                "复制激活命令",
+                                color = if (on) c.accent else c.dim.copy(alpha = 0.5f),
+                                fontSize = 13.sp,
+                                modifier = Modifier.clickable(enabled = on) {
+                                    val cb = act.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                        as android.content.ClipboardManager
+                                    cb.setPrimaryClip(android.content.ClipData.newPlainText("cmd", cmd))
+                                    act.toast("激活命令已复制")
+                                }
+                            )
+                        }
+                        if (wifiBusy) {
+                            Spacer(Modifier.height(6.dp))
+                            Text("正在连接 127.0.0.1:5555 …", color = c.dim, fontSize = 11.sp)
+                        }
+                        if (wifiMsg.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                wifiMsg,
+                                color = if (wifiMsg.contains("成功")) c.green else c.orange,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "内嵌 server（assets/shizuku_server.dex），需借外部 shell 拉起一次；" +
+                                "执行后以独立进程常驻，重启手机失效。",
+                            color = c.dim,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+
+                    ChannelKind.ADB -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (adbBusy) "正在握手 …" else "测试连接",
+                                color = if (!on || adbBusy) c.dim.copy(alpha = 0.5f) else c.accent,
+                                fontSize = 13.sp,
+                                modifier = Modifier.clickable(enabled = on && !adbBusy) {
+                                    adbBusy = true
+                                    adbMsg = ""
+                                    scope.launch {
+                                        val r = runCatching {
+                                            AdbClient.shell(
+                                                "127.0.0.1", 5555, "id", act,
+                                                onNeedAuth = {
+                                                    act.toast("请在系统弹窗中勾选「始终允许」并点允许")
+                                                }
+                                            )
+                                        }.getOrElse {
+                                            AdbClient.Result(false, it.message ?: it.toString())
+                                        }
+                                        adbMsg = if (r.ok) "连接成功：" + r.output.trim().take(60)
+                                        else "连接失败：" + r.output.trim().take(80)
+                                        adbBusy = false
+                                    }
+                                }
+                            )
+                            if (adbMsg.isNotEmpty()) {
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    adbMsg,
+                                    color = if (adbMsg.startsWith("连接成功")) c.green else c.orange,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "直连本机 adbd（127.0.0.1:5555），身份为 shell：可执行 appops / pm / settings，" +
+                                "但无法改 /system、读不到 /data/data；每次执行都需重新握手。",
+                            color = c.dim,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionTitle("Shizuku server 详情")
             RowBox {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -2285,7 +2528,7 @@ private fun ChannelScreen(act: MainActivity) {
                         color = c.accent,
                         fontSize = 13.sp,
                         modifier = Modifier.clickable {
-                            scope.launch { refresh() }
+                            scope.launch { refresh(force = true) }
                         }
                     )
                 }

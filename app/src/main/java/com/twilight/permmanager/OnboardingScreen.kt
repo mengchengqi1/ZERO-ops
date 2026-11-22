@@ -96,9 +96,15 @@ private fun backgroundRestricted(ctx: Context): Boolean = runCatching {
     am.isBackgroundRestricted
 }.getOrDefault(false)
 
-/** Shizuku 通道是否可用且已授权。 */
-private fun shizukuReady(): Boolean =
-    runCatching { ShellExecutor.isAvailable() && ShellExecutor.isGranted() }.getOrDefault(false)
+/**
+ * 是否具备「下发命令」的能力。
+ *
+ * 注意这里是**三通道**语义（Root / Shizuku / Adb），不能只看 Shizuku：
+ * 只装了 Magisk 的机器上 Shizuku 永远不是 granted，而 Root 明明能用。
+ * 判定统一收口到 [ShellExecutor.canExec]。
+ */
+private fun execReady(): Boolean =
+    runCatching { ShellExecutor.canExec() }.getOrDefault(false)
 
 /* ---------- 入口 ---------- */
 
@@ -119,12 +125,12 @@ internal fun OnboardingScreen(act: MainActivity, onClose: () -> Unit) {
     // 三项状态。初值统一取实时值，此后每次回到前台重算。
     var batteryOk by remember { mutableStateOf(ignoringBattery(ctx)) }
     var bgOk by remember { mutableStateOf(!backgroundRestricted(ctx)) }
-    var shizukuOk by remember { mutableStateOf(shizukuReady()) }
+    var shizukuOk by remember { mutableStateOf(execReady()) }
 
     fun refreshAll() {
         batteryOk = ignoringBattery(ctx)
         bgOk = !backgroundRestricted(ctx)
-        shizukuOk = shizukuReady()
+        shizukuOk = execReady()
     }
 
     // 用户从系统设置页返回时必须立刻刷状态，否则会看到「明明授权了还显示未开启」。
