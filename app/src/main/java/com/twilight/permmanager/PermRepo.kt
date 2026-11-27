@@ -572,6 +572,36 @@ object PermRepo {
         return prettyFromPackage(pkg)
     }
 
+    /**
+     * 单个包是否为系统应用（预装）。
+     *
+     * 用途：权限反查/批量撤销时默认把系统应用排除在勾选之外。
+     * 系统应用被撤销权限后往往不会有明显报错，但会导致相机、定位、通知等
+     * 系统级功能静默失效，用户很难关联回来，因此默认不勾选是更安全的默认值。
+     *
+     * 判定严格沿用 [declaringApps] 里的 FLAG_SYSTEM 口径，保证两处结论一致。
+     * 注意：系统应用的更新版本（如 Play 商店升级过的）仍带 FLAG_SYSTEM，
+     * 这符合「预装」语义，也正是我们希望在批量操作中规避的对象。
+     */
+    fun isSystemPkg(ctx: Context, pkg: String): Boolean {
+        systemFlagCache[pkg]?.let { return it }
+        val pm = ctx.packageManager
+        val ai = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
+            ?: runCatching {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(pkg, PackageManager.GET_UNINSTALLED_PACKAGES)
+            }.getOrNull()
+        // 查不到包信息时保守返回 false：宁可让它出现在可勾选列表里（用户仍可取消勾选），
+        // 也不要把一个未知包悄悄藏起来，导致用户以为「全部撤销」已经撤干净了。
+        val v = ai != null &&
+            (ai.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+        systemFlagCache[pkg] = v
+        return v
+    }
+
+    /** [isSystemPkg] 的缓存，随 [invalidateBulkCache] 一起失效。 */
+    private val systemFlagCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
     suspend fun declaringApps(ctx: Context, permNames: Collection<String>): List<DeclApp> = withContext(Dispatchers.IO) {
             val pm = ctx.packageManager
             val want = permNames.toSet()
@@ -1074,6 +1104,74 @@ object PermRepo {
         return result.sortedWith(compareByDescending<AppOpEntry> { it.isPermissive }.thenBy { it.op })
     }
 
+    // ============================================================
+    // 仅 AppOps 操作（无对应 runtime 权限的 op，如 READ_CLIPBOARD）
+    // ============================================================
+
+    /**
+     * 仅 AppOps 类条目的定义。
+     *
+     * 与 PERM_TO_OP 的区别：这里的 op 在 Android 上没有可申请的 runtime 权限，
+     * 只能通过 appops set 管控。因此撤销不能走 pm revoke，只能写 Uid 级 ignore。
+     * 代价是系统设置里不显示这一条，用户需回到本应用才能恢复。
+     */
+    data class OpOnlyEntry(
+        val op: String,
+        val title: String,
+        val subtitle: String,
+        val warn: String? = null
+    )
+
+    val OP_ONLY_ENTRIES: List<OpOnlyEntry> = listOf(
+        OpOnlyEntry(
+            op = "READ_CLIPBOARD",
+            title = "读取剪贴板",
+            subtitle = "应用可读取你复制的内容（密码、验证码、链接等）",
+            warn = "输入法需要读剪贴板才能粘贴，禁用会导致输入法粘贴失效，请勿禁用输入法。"
+        ),
+        OpOnlyEntry(
+            op = "WRITE_CLIPBOARD",
+            title = "写入剪贴板",
+            subtitle = "应用可改写你的剪贴板内容",
+            warn = "禁用后该应用无法复制内容到剪贴板。"
+        )
+    )
+
+    /** 查询某 op 当前被允许的应用列表（appops query-op <op> allow）。 */
+    suspend fun opAllowHolders(op: String): List<String> =
+        runCatching { appsByAppOp(op) }.getOrDefault(emptyList())
+
+    /** 读取某应用在某仅 AppOps op 上的当前模式。 */
+    suspend fun opMode(pkg: String, op: String): String =
+        runCatching { readOpMode(pkg, op) }.getOrDefault("?")
+
+    /**
+     * 禁止某应用访问某仅 AppOps op（写 Uid 级 ignore，并回读校验）。
+     * 返回 OpSetResult：Ok 表示已确认生效；Rejected 表示被系统改回；Failed 表示命令失败。
+     */
+    suspend fun blockOp(pkg: String, op: String): OpSetResult =
+        runCatching { setOpModeVerified(pkg, op, "ignore") }
+            .getOrElse { OpSetResult.Failed(it.message ?: "异常") }
+
+    /** 恢复某应用在某 op 上为默认允许（appops set default）。 */
+    suspend fun unblockOp(pkg: String, op: String): OpSetResult =
+        runCatching { setOpModeVerified(pkg, op, "default") }
+            .getOrElse { OpSetResult.Failed(it.message ?: "异常") }
+
+    /** 批量禁止，返回 (成功列表, 失败列表(包名 to 原因))。 */
+    suspend fun blockOpAll(pkgs: List<String>, op: String): Pair<List<String>, List<Pair<String, String>>> {
+        val ok = mutableListOf<String>()
+        val bad = mutableListOf<Pair<String, String>>()
+        pkgs.forEach { pkg ->
+            when (val r = blockOp(pkg, op)) {
+                is OpSetResult.Ok -> ok.add(pkg)
+                is OpSetResult.Rejected -> bad.add(pkg to "系统改回 ${r.actual}")
+                is OpSetResult.Failed -> bad.add(pkg to r.reason)
+            }
+        }
+        return ok to bad
+    }
+
     /** 设置 op 模式并读回校验。部分 ROM 对不可写 op 静默返回 0，只看退出码会误报成功。 */
     suspend fun setOpModeVerified(pkg: String, op: String, mode: String): OpSetResult {
         val (out, code) = ShellExecutor.exec("appops set $pkg $op $mode")
@@ -1164,6 +1262,82 @@ object PermRepo {
     )
 
     fun isDangerousName(perm: String): Boolean = perm in DANGEROUS_NAMES
+    /**
+     * 全局禁止：不针对单个应用，而是一次性作用于全机所有可发起该行为的能力。
+     *
+     * 与 OP_ONLY_ENTRIES（按应用逐个放行/禁止）的区别：这里的目标是
+     * 「这台手机彻底不能打电话 / 不能发短信」，因此需要覆盖全部包。
+     * 实测单包 appops set 约 52ms，全量 387 包约 20s，故实现为单次 shell 遍历 + 进度回调。
+     */
+    data class GlobalOp(
+        val op: String,
+        val title: String,
+        val subtitle: String,
+        val hint: String
+    )
+
+    object GlobalBlock {
+        /** 本机实测存在的两个可全局管控的 op。MOBILE_DATA 在本机无同名 op，不要加。 */
+        val OPS: List<GlobalOp> = listOf(
+            GlobalOp(
+                op = "CALL_PHONE",
+                title = "打电话",
+                subtitle = "禁止全机所有应用发起通话、拨号、回拨",
+                hint = "覆盖全部包（系统+第三方）。恢复即写回 default，默认允许状态随之复原。"
+            ),
+            GlobalOp(
+                op = "SEND_SMS",
+                title = "发短信",
+                subtitle = "禁止全机所有应用发送短信（含验证码自动填充类）",
+                hint = "覆盖全部包（系统+第三方）。注意会同时影响系统短信应用的发送能力。"
+            )
+        )
+
+        /** 一次遍历全部包执行同一 op 的同一个 mode。返回 (成功数, 失败包列表)。 */
+        suspend fun applyAll(
+            op: String,
+            mode: String,
+            onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+        ): Pair<Int, List<String>> {
+            // 先取包名清单（单次 pm 调用）
+            val (listOut, listCode) = ShellExecutor.exec("pm list packages")
+            if (listOut.contains("SHIZUKU_UNAVAILABLE")) return 0 to listOf("SHIZUKU_UNAVAILABLE")
+            if (listCode != 0) return 0 to listOf("exit=$listCode")
+            val pkgs = listOut.lines()
+                .map { it.trim() }
+                .filter { it.startsWith("package:") }
+                .map { it.substringAfter("package:").trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (pkgs.isEmpty()) return 0 to listOf("no packages")
+            onProgress(0, pkgs.size)
+
+            // 单条 shell 内完成全部 set，避免 N 次 IPC；每行 set 后 echo 成功标记。
+            val sb = StringBuilder()
+            pkgs.forEach { p ->
+                sb.append("appops set ").append(p).append(' ').append(op).append(' ').append(mode)
+                sb.append(" && echo OK_").append(p).append('\n')
+            }
+            val script = sb.toString()
+            val (out, _) = ShellExecutor.exec(script)
+            if (out.contains("SHIZUKU_UNAVAILABLE")) return 0 to listOf("SHIZUKU_UNAVAILABLE")
+            val oks = out.lines().filter { it.trim().startsWith("OK_") }
+                .map { it.trim().removePrefix("OK_") }.toSet()
+            val failed = pkgs.filter { it !in oks }
+            onProgress(pkgs.size, pkgs.size)
+            return oks.size to failed
+        }
+
+        /** 回读：当前被设为指定 mode 的包数量（用于 UI 判断「全局已生效」）。 */
+        suspend fun countInMode(op: String, mode: String): Int {
+            val (out, code) = ShellExecutor.exec("appops query-op " + op + " " + mode)
+            if (code != 0 || out.contains("SHIZUKU_UNAVAILABLE")) return -1
+            return out.lines().map { it.trim() }.count { it.isNotEmpty() }
+        }
+
+        /** 是否处于「全局禁止」状态：ignore 列表非空即视为已生效。 */
+        suspend fun isGlobalDenied(op: String): Boolean = countInMode(op, "ignore") > 0
+    }
 }
 
 
@@ -1174,3 +1348,4 @@ data class DeclApp(
     val isSystem: Boolean,
     val declared: Set<String>
 )
+

@@ -70,7 +70,7 @@ import kotlinx.coroutines.withContext
  *  4. 快捷功能网格
  */
 @Composable
-internal fun OverviewScreen(act: MainActivity, visible: Boolean = true) {
+internal fun OverviewScreen(act: MainActivity, visible: Boolean = true, refreshTick: Int = 0) {
     val c = LocalEggColors.current
     val scope = rememberCoroutineScope()
 
@@ -83,7 +83,8 @@ internal fun OverviewScreen(act: MainActivity, visible: Boolean = true) {
 
     // 页面常驻组合树（AppRoot 用 zIndex/alpha 控制可见性），LaunchedEffect(Unit) 只会跑一次，
     // 因此这里必须以「变为可见」为触发点重读历史，否则在别的页面扫描出变更后回到总览仍看到空图。
-    LaunchedEffect(visible) {
+    // refreshTick 作为全局刷新广播：用户点「刷新数据」时递增，即使本页已可见也要重跑。
+    LaunchedEffect(visible, refreshTick) {
         if (visible) history = withContext(Dispatchers.IO) { Store.readHistory(act) }
     }
     // latest 仍作为手动刷新触发器：快照成功等场景可以递增它强制重读。
@@ -106,7 +107,7 @@ internal fun OverviewScreen(act: MainActivity, visible: Boolean = true) {
             .getOrNull() ?: "?"
     }
     var shizukuReady by remember { mutableStateOf(false) }
-    LaunchedEffect(visible) {
+    LaunchedEffect(visible, refreshTick) {
         if (visible) {
             shizukuReady = runCatching {
                 // 三通道语义：Root 设备上 Shizuku 永远不 granted，但命令照样能跑。

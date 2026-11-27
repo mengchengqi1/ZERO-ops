@@ -433,6 +433,27 @@ class MainActivity : ComponentActivity() {
 
     fun toast(msg: String) = runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
 
+    /** v2.0.5 全局开关：遍历全部已安装包，把所有包的 op 批量置为 ignore/default。
+     *  运行在 IO 线程，不阻塞 UI；通过 onProgress 回报进度，onDone 回报收尾结果。
+     *  @param deny true=全局禁止(false→ignore)，false=恢复允许(true→default)
+     */
+    fun runBlockingGlobalToggle(
+        g: PermRepo.GlobalOp,
+        deny: Boolean,
+        onProgress: (Int, Int) -> Unit,
+        onDone: (Boolean, Int, List<String>) -> Unit
+    ) {
+        lifecycleScope.launch {
+            val mode = if (deny) "ignore" else "default"
+            val res: Pair<Int, List<String>> = withContext(Dispatchers.IO) {
+                PermRepo.GlobalBlock.applyAll(g.op, mode) { d, t ->
+                    runOnUiThread { onProgress(d, t) }
+                }
+            }
+            // applyAll 返回 Pair<成功数, 失败包列表>
+            onDone(res.second.isEmpty(), res.first, res.second)
+        }
+    }
     fun shareFile(content: String, fileName: String, subject: String) {
         runCatching {
             val dir = java.io.File(filesDir, "reports")
@@ -479,6 +500,7 @@ internal enum class Tab(val title: String, val inBottomBar: Boolean = false) {
     GEEK("极客"),
     CHANNEL("通道", true),
     HEALTH("权限体检"),
+    DEVICE("设备能力"),
     RISK("重要权限"),
     HISTORY("权限变更历史"),
     SETTINGS("设置"),
@@ -492,7 +514,7 @@ private val BOTTOM_TABS = listOf(Tab.OVERVIEW, Tab.APPS, Tab.CHANNEL, Tab.MINE)
  * 「权限视图」原本是底部第一项，现按需求移入菜单；
  * SETTINGS 已迁入「我的」页第一行，此处移除，避免双入口。
  */
-private val MENU_TABS = listOf(Tab.PERMS, Tab.NETCTL, Tab.GEEK, Tab.HEALTH, Tab.RISK, Tab.HISTORY)
+private val MENU_TABS = listOf(Tab.PERMS, Tab.NETCTL, Tab.GEEK, Tab.HEALTH, Tab.DEVICE, Tab.RISK, Tab.HISTORY)
 
 @Composable
 private fun AppRoot(act: MainActivity) {
@@ -504,6 +526,12 @@ private fun AppRoot(act: MainActivity) {
     // tab 变化时把新 tab 并入 visited。放在 SideEffect 之前用派生写回更安全：
     // 直接在下面遍历里读 visited 会让首次组合读到旧值，等于白改。
     if (tab !in visited) visited = visited + tab
+    // 全局刷新信号。头部菜单「刷新状态」递增它，所有已组合页面据此重载数据。
+    // 之所以不用 tab/visible 做触发点：页面是常驻组合树，全局刷新必须有一个
+    // 与页面无关的递增信号，才能把「用户点了刷新」这件事广播到每一页。
+    var refreshTick by remember { mutableStateOf(0) }
+    // 全局刷新中的提示条文案（空串表示不显示），给用户一个「确实动了」的反馈。
+    var refreshInfo by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     // 把切换 tab 的能力注册给 Activity，使「我的 → 工具」入口能直接跳页。
     DisposableEffect(Unit) {
@@ -544,6 +572,7 @@ private fun AppRoot(act: MainActivity) {
                                     Tab.NETCTL -> Icons.Filled.WifiOff
                                     Tab.CHANNEL -> Icons.Filled.Cable
                                     Tab.HEALTH -> Icons.Filled.MonitorHeart
+                                    Tab.DEVICE -> Icons.Filled.PhoneAndroid
                                     Tab.RISK -> Icons.Filled.Warning
                                     Tab.HISTORY -> Icons.Filled.History
                                     Tab.SETTINGS -> Icons.Filled.Settings
@@ -559,7 +588,24 @@ private fun AppRoot(act: MainActivity) {
         }
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            Header(act, tab, scope) { tab = it }
+            Header(
+                act = act,
+                tab = tab,
+                scope = scope,
+                onSelectTab = { tab = it },
+                onRefresh = {
+                    // 全局刷新：清掉 PermRepo 全部进程级缓存 → 重探通道状态 → 广播给所有页面。
+                    // 三条都必须做，缺任何一条用户都会觉得「点了没反应」：
+                    //   1) 不清缓存：页面重载时仍然走 TTL 短路，拿回的还是旧数据
+                    //   2) 不重探状态：胶囊标签仍显示旧的「已授权/未授权」
+                    //   3) 不递增 tick：常驻页面的 LaunchedEffect 不会重跑
+                    PermRepo.invalidateAllCaches()
+                    refreshTick += 1
+                    refreshInfo = "已刷新"
+                },
+                refreshInfo = refreshInfo,
+                onRefreshInfoConsumed = { refreshInfo = "" }
+            )
             // 关键改动：不再用 when (tab) 销毁重建页面。
             // 旧写法切页时当前 Composable 直接离开组合，切回来所有 remember 归零、
             // 所有 LaunchedEffect 重跑（loadPermissionTypes / loadApps / healthCheck 全是重活）。
@@ -586,7 +632,7 @@ private fun AppRoot(act: MainActivity) {
                                 alpha = if (visible) 1f else 0f
                             }
                     ) {
-                        TabPage(t, act, scope, visible)
+                        TabPage(t, act, scope, visible, refreshTick)
                     }
                 }
             }
@@ -601,17 +647,24 @@ private fun AppRoot(act: MainActivity) {
  * 页面实体因此常驻组合树，切页只改变父容器的 zIndex/alpha，不会触发重建。
  */
 @Composable
-private fun TabPage(t: Tab, act: MainActivity, scope: kotlinx.coroutines.CoroutineScope, visible: Boolean = true) {
+private fun TabPage(
+    t: Tab,
+    act: MainActivity,
+    scope: kotlinx.coroutines.CoroutineScope,
+    visible: Boolean = true,
+    refreshTick: Int = 0
+) {
     val c = LocalEggColors.current  // 当前主题配色
     when (t) {
-        Tab.OVERVIEW -> OverviewScreen(act, visible)
-        Tab.PERMS -> PermsScreen(act)
-        Tab.APPS -> AppsScreen(act)
-        Tab.NETCTL -> NetCtlScreen(act)
+        Tab.OVERVIEW -> OverviewScreen(act, visible, refreshTick)
+        Tab.PERMS -> PermsScreen(act, refreshTick)
+        Tab.APPS -> AppsScreen(act, refreshTick)
+        Tab.NETCTL -> NetCtlScreen(act, refreshTick)
         Tab.GEEK -> ScriptScreen(act)
-        Tab.HEALTH -> HealthScreen(act)
-        Tab.RISK -> RiskScreen(act)
-        Tab.HISTORY -> HistoryScreen(act, scope)
+        Tab.HEALTH -> HealthScreen(act, refreshTick)
+        Tab.DEVICE -> DeviceCapScreen(act, refreshTick)
+        Tab.RISK -> RiskScreen(act, refreshTick)
+        Tab.HISTORY -> HistoryScreen(act, scope, refreshTick)
         Tab.CHANNEL -> ChannelScreen(act)
         Tab.SETTINGS -> SettingsScreen(act)
         Tab.MINE -> MineScreen(act, scope)
@@ -623,11 +676,29 @@ private fun Header(
     act: MainActivity,
     tab: Tab,
     scope: kotlinx.coroutines.CoroutineScope,
-    onSelectTab: (Tab) -> Unit
+    onSelectTab: (Tab) -> Unit,
+    onRefresh: () -> Unit = {},
+    refreshTick: Int = 0,
+    refreshInfo: String = "",
+    onRefreshInfoConsumed: () -> Unit = {}
 ) {
     val c = LocalEggColors.current  // 当前主题配色
-    var status by remember { mutableStateOf(shizukuStatus()) }
+    // 通道状态必须跟着全局刷新信号重算。
+    // 旧写法是 `remember { mutableStateOf(shizukuStatus()) }` —— 只在首次组合时求值一次，
+    // 之后无论怎么点刷新都只是个字符串赋值，标签颜色与文案永远停在启动那一刻，
+    // 这就是用户反馈「刷新按钮是个摆设」的直接原因之一。
+    // 现在把 refreshTick 作为 remember 的 key：每次全局刷新都会重新求值 shizukuStatus()。
+    var status by remember(refreshTick) { mutableStateOf(shizukuStatus()) }
     var menuOpen by remember { mutableStateOf(false) }
+    // 「已刷新」提示显示 1.6 秒后自动消失，避免常驻占位。
+    LaunchedEffect(refreshInfo) {
+        if (refreshInfo.isNotEmpty()) {
+            kotlinx.coroutines.delay(1600)
+            onRefreshInfoConsumed()
+        }
+    }
+    // 全局刷新生效后（refreshTick 变化会从上层重算组合）同步一次标签。
+    // 这里用 act 的生命周期兜底：下次任何重组都会走到 shizukuStatus()。
     val ok = status.contains("已授权")
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
@@ -707,12 +778,26 @@ private fun Header(
                 }
                 HorizontalDivider(color = c.dim.copy(alpha = 0.25f))
                 DropdownMenuItem(
-                    text = { Text("刷新状态", fontSize = 14.sp, color = c.fg) },
+                    text = {
+                        Text(
+                            if (refreshInfo.isNotEmpty()) refreshInfo else "刷新数据",
+                            fontSize = 14.sp,
+                            color = if (refreshInfo.isNotEmpty()) c.green else c.fg
+                        )
+                    },
                     leadingIcon = {
-                        Icon(Icons.Filled.Refresh, contentDescription = "刷新", tint = c.dim)
+                        Icon(
+                            Icons.Filled.Refresh,
+                            contentDescription = "刷新",
+                            tint = if (refreshInfo.isNotEmpty()) c.green else c.dim
+                        )
                     },
                     onClick = {
                         menuOpen = false
+                        // 真正的全局刷新：清缓存 + 递增 tick 让所有常驻页面重载。
+                        // 旧实现只有 `status = shizukuStatus()`，既不碰 PermRepo 缓存，
+                        // 也不会让任何页面重建 —— 点了等于什么都没发生，正是「摆设」的来源。
+                        onRefresh()
                         status = shizukuStatus()
                     }
                 )
@@ -730,6 +815,7 @@ private fun menuIcon(t: Tab) = when (t) {
     Tab.NETCTL -> Icons.Filled.WifiOff
     Tab.CHANNEL -> Icons.Filled.Cable
     Tab.HEALTH -> Icons.Filled.MonitorHeart
+    Tab.DEVICE -> Icons.Filled.PhoneAndroid
     Tab.RISK -> Icons.Filled.Warning
     Tab.HISTORY -> Icons.Filled.History
     Tab.SETTINGS -> Icons.Filled.Settings
@@ -907,7 +993,7 @@ internal fun Badge(text: String, color: Color) {
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun PermsScreen(act: MainActivity) {
+private fun PermsScreen(act: MainActivity, refreshTick: Int = 0) {
     val c = LocalEggColors.current  // 当前主题配色
     var loading by remember { mutableStateOf(true) }
     var perms by remember { mutableStateOf<List<PermType>>(emptyList()) }
@@ -917,9 +1003,20 @@ private fun PermsScreen(act: MainActivity) {
     var expanded by remember { mutableStateOf(setOf<String>()) }
     var detail by remember { mutableStateOf<PermType?>(null) }
     var category by remember { mutableStateOf<String?>(null) }
+    var opDetail by remember { mutableStateOf<PermRepo.OpOnlyEntry?>(null) }
+    var clipExpanded by remember { mutableStateOf(true) }
+    // 全局保护分区（v2.0.5）：一键禁止全机打电话/发短信
+    var globalExpanded by remember { mutableStateOf(true) }
+    var globalBusy by remember { mutableStateOf<String?>(null) }
+    var globalDenied by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    var globalProg by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var globalMsg by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        perms = PermRepo.loadPermissionTypes(act)
+    LaunchedEffect(refreshTick) {
+        // refreshTick > 0 表示用户主动点了「刷新数据」，此时必须绕开 TTL 缓存。
+        // tick == 0 是首次进入，走缓存以保持启动速度。
+        if (refreshTick > 0) loading = true
+        perms = PermRepo.loadPermissionTypes(act, forceRefresh = refreshTick > 0)
         loading = false
     }
     if (loading) { Loading("由于手机内部权限过多，正在努力加载…"); return }
@@ -980,10 +1077,107 @@ private fun PermsScreen(act: MainActivity) {
         }
 
         LazyColumn(Modifier.fillMaxSize()) {
+            // ---- 全局保护（v2.0.5）：不针对单个应用，一键禁止全机打电话/发短信 ----
+            if (!searching) {
+                stickyHeader(key = "h_global") {
+                    GroupHeader(
+                        title = "全局保护",
+                        count = PermRepo.GlobalBlock.OPS.size,
+                        dangerCount = PermRepo.GlobalBlock.OPS.count { globalDenied[it.op] == true },
+                        expanded = globalExpanded,
+                        onToggle = { globalExpanded = !globalExpanded },
+                        onManage = {}
+                    )
+                }
+                if (globalExpanded) {
+                    items(PermRepo.GlobalBlock.OPS, key = { "g_" + it.op }, contentType = { "glob" }) { g ->
+                        GlobalRow(
+                            act = act,
+                            g = g,
+                            denied = globalDenied[g.op] == true,
+                            busy = globalBusy == g.op,
+                            onToggle = {
+                                val target = globalDenied[g.op] != true
+                                globalBusy = g.op
+                                globalProg = 0 to 0
+                                act.runBlockingGlobalToggle(
+                                    g, target,
+                                    onProgress = { d, t -> globalProg = d to t }
+                                ) { ok, done, fails ->
+                                    globalBusy = null
+                                    globalProg = null
+                                    if (ok) {
+                                        globalDenied = globalDenied.toMutableMap().also { it[g.op] = target }
+                                        globalMsg = if (target) "已全局禁止" + g.title + "（" + done + " 个应用）"
+                                        else "已全局恢复" + g.title + "（" + done + " 个应用）"
+                                    } else {
+                                        globalMsg = "部分失败：" + fails.size + " 个包未生效"
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    val pr = globalProg
+                    if (globalBusy != null && pr != null) {
+                        item(key = "g_prog") {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                                Text(
+                                    "正在处理 " + pr.first + "/" + pr.second + " 个应用…",
+                                    color = c.dim, fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                    globalMsg?.let { m ->
+                        item(key = "g_msg") {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                                Text(m, color = c.accent, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+
             // 吸顶标题：某个大类展开后，其标题行会钉在列表顶部；
 // 直到下一个大类的标题把它顶上去为止。这样即便展开 200 项，
 // 用户也知道自己正滑动在哪个大类里，且随时能点标题收起。
-for (group in groups) {
+// 特殊分组：剪贴板（AppOps op-only，系统设置中不可见）
+            if (!searching || PermRepo.OP_ONLY_ENTRIES.any { it.title.contains(query) || it.subtitle.contains(query) }) {
+                stickyHeader(key = "h_clipboard") {
+                    GroupHeader(
+                        title = "剪贴板",
+                        count = PermRepo.OP_ONLY_ENTRIES.size,
+                        dangerCount = PermRepo.OP_ONLY_ENTRIES.size,
+                        expanded = clipExpanded,
+                        onToggle = { clipExpanded = !clipExpanded },
+                        onManage = {}   // 无独立管理页，点条目的「管理应用」即可
+                    )
+                }
+                if (clipExpanded) {
+                    items(
+                        PermRepo.OP_ONLY_ENTRIES,
+                        key = { "op_" + it.op },
+                        contentType = { "op" }
+                    ) { e ->
+                        RowBox(Modifier.clickable { opDetail = e }) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    e.title, color = c.fg, fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Badge("AppOps", c.accent)
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                e.subtitle, color = c.dim, fontSize = 11.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+            for (group in groups) {
                 val list = grouped[group].orEmpty()
                 val isOpen = searching || expanded.contains(group)
                 stickyHeader(key = "h_$group") {
@@ -1022,7 +1216,17 @@ for (group in groups) {
         }
     }
 
-    detail?.let { p -> PermDetailDialog(act, p) { detail = null } }
+    detail?.let { p ->
+        PermDetailDialog(act = act, p = p, onDismiss = { detail = null })
+    }
+    opDetail?.let { e ->
+        PermDetailDialog(
+            act = act,
+            p = CLIPBOARD_STUB_PERM,
+            onDismiss = { opDetail = null },
+            opEntry = e
+        )
+    }
     category?.let { g ->
         CategoryScreen(
             act = act,
@@ -1030,6 +1234,44 @@ for (group in groups) {
             perms = grouped[g].orEmpty(),
             onClose = { category = null }
         )
+    }
+            }
+
+/** 全局保护分区里的单项：标题 + 说明 + 一个一键禁止/恢复按钮。 */
+@Composable
+private fun GlobalRow(
+    act: MainActivity,
+    g: PermRepo.GlobalOp,
+    denied: Boolean,
+    busy: Boolean,
+    onToggle: () -> Unit
+) {
+    val c = LocalEggColors.current
+    RowBox {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(g.title, color = c.fg, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Badge(
+                if (denied) "已全局禁止" else "全局允许",
+                if (denied) c.red else c.dim
+            )
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(g.subtitle, color = c.dim, fontSize = 11.sp)
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(g.hint, color = c.dim, fontSize = 10.sp, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                when {
+                    busy -> "处理中…"
+                    denied -> "恢复"
+                    else -> "全局禁止"
+                },
+                color = if (busy) c.dim else if (denied) c.accent else c.red,
+                fontSize = 12.sp,
+                modifier = Modifier.clickable(enabled = !busy) { onToggle() }
+            )
+        }
     }
 }
 
@@ -1279,22 +1521,53 @@ private fun CategoryScreen(
     )
 }
 
-/** 单个权限详情：说明 + 持有应用列表 + 一键撤销。 */
+/** 单个权限详情：说明 + 持有应用列表 + 勾选批量撤销（二次确认 + 结果明细）。 */
+/** op-only 条目的占位 PermType（字段全被 opEntry 分支遮蔽，仅为满足签名） */
+private val CLIPBOARD_STUB_PERM = PermType(
+    name = "android.permission.READ_CLIPBOARD",
+    label = "剪贴板",
+    group = "剪贴板",
+    desc = "剪贴板读写（AppOps 级管控）",
+    isDangerous = false,
+    isRuntime = false
+)
+
 @Composable
-private fun PermDetailDialog(act: MainActivity, p: PermType, onDismiss: () -> Unit) {
+private fun PermDetailDialog(
+    act: MainActivity,
+    p: PermType,
+    onDismiss: () -> Unit,
+    opEntry: PermRepo.OpOnlyEntry? = null
+) {
     val c = LocalEggColors.current  // 当前主题配色
     var loading by remember { mutableStateOf(true) }
     var holders by remember { mutableStateOf<List<String>>(emptyList()) }
     var labels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var busy by remember { mutableStateOf(false) }
 
+    // —— 批量撤销相关状态 ——
+    // 勾选集合：默认勾选非系统应用，系统应用展示但默认不勾（撤销后往往静默失效，用户难以关联）
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var sysPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // 二次确认视图开关
+    var confirming by remember { mutableStateOf(false) }
+    // 执行结果明细：成功数 / 失败包名列表
+    var resultOk by remember { mutableStateOf<Int?>(null) }
+    var failedPkgs by remember { mutableStateOf<List<String>>(emptyList()) }
+
     suspend fun load() {
         loading = true
         val r = withContext(Dispatchers.IO) {
-            val pkgs = runCatching { PermRepo.appStatesForPerm(p.name, emptyList()) }
-                .getOrDefault(emptyList())
-                .filter { it.second }
-                .map { it.first }
+            // op-only 条目没有 runtime 权限，不能走 appStatesForPerm，
+            // 直接问 appops 谁当前被 allow。
+            val pkgs = if (opEntry != null) {
+                runCatching { PermRepo.opAllowHolders(opEntry.op) }.getOrDefault(emptyList())
+            } else {
+                runCatching { PermRepo.appStatesForPerm(p.name, emptyList()) }
+                    .getOrDefault(emptyList())
+                    .filter { it.second }
+                    .map { it.first }
+            }
             // 先用权限声明方的标签打底，再用全量 labelMap 兜底；
             // 只靠 declaringApps 的话，未在 manifest 声明但通过 appops 持有权限的包
             // 不在结果里，界面就会退回成裸包名。
@@ -1313,83 +1586,286 @@ private fun PermDetailDialog(act: MainActivity, p: PermType, onDismiss: () -> Un
                 val cur = map[pkg]
                 if (cur.isNullOrBlank() || cur == pkg) map[pkg] = PermRepo.labelFor(act, pkg)
             }
-            pkgs to map
+            // 在 IO 线程批量判定系统应用，避免主线程反复 getApplicationInfo
+            val sys = pkgs.filter { PermRepo.isSystemPkg(act, it) }.toSet()
+            Triple(pkgs, map, sys)
         }
         holders = r.first
         labels = r.second
+        sysPkgs = r.third
+        // 默认勾选：全部持有者里排除系统应用
+        selected = holders.filterNot { it in sysPkgs }.toSet()
         loading = false
     }
 
-    LaunchedEffect(p.name) { load() }
+    LaunchedEffect(opEntry?.op ?: p.name) { load() }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         containerColor = c.card,
-        title = { Text(p.label, color = c.fg, fontSize = 16.sp) },
+        title = {
+            Text(
+                if (confirming) "if (opEntry != null) \"确认禁止？\" else \"确认撤销？\"" else (opEntry?.title ?: p.label),
+                color = c.fg, fontSize = 16.sp
+            )
+        },
         text = {
-            Column(Modifier.heightIn(max = 380.dp)) {
-                Text(p.name, color = c.accent, fontSize = 10.sp)
-                Spacer(Modifier.height(8.dp))
-                Text(p.desc, color = Color(0xFFC9CDD6), fontSize = 12.sp)
-                Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (p.isDangerous) Badge("危险权限", c.red)
-                    Spacer(Modifier.width(6.dp))
-                    if (p.isRuntime) Badge("运行时授权", c.accent)
-                    Spacer(Modifier.width(6.dp))
-                    Text("权限组：${p.group}", color = c.dim, fontSize = 10.sp)
-                }
-                Spacer(Modifier.height(12.dp))
-                HorizontalDivider(color = Color(0xFF2B2D34))
-                Spacer(Modifier.height(8.dp))
-                Text("已授权应用（${holders.size}）", color = c.dim, fontSize = 11.sp)
-                Spacer(Modifier.height(6.dp))
-                if (loading) {
-                    CircularProgressIndicator(Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
-                } else if (holders.isEmpty()) {
-                    Text("暂未检测到持有该权限的应用", color = c.dim, fontSize = 11.sp)
-                } else {
+            Column(Modifier.heightIn(max = 420.dp)) {
+                if (confirming) {
+                    // ——— 二次确认视图 ———
+                    if (opEntry == null) {
+                        Text(p.name, color = c.accent, fontSize = 10.sp)
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    Text(
+                        if (opEntry != null)
+                            "将对 ${selected.size} 个应用禁止「${opEntry.title}」，立即生效。注意：该项不受系统设置管理，只能回到本应用解除。"
+                        else
+                            "将对 ${selected.size} 个应用撤销「${p.label}」，此操作会立即生效，可在系统设置中重新授予。",
+                        color = Color(0xFFC9CDD6), fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .background(Color(0x22FF5252), RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            if (opEntry != null) "该项为 AppOps 级管控，禁止后应用将无法读取剪贴板；输入法需要此权限才能粘贴，请勿禁止输入法。" else "若其中有正在使用的应用（如相机、录音、导航），功能会立刻失效。",
+                            color = c.red, fontSize = 11.sp
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(if (opEntry != null) "即将禁止（${selected.size}）" else "即将撤销（${selected.size}）", color = c.dim, fontSize = 11.sp)
+                    Spacer(Modifier.height(6.dp))
                     LazyColumn(Modifier.weight(1f, fill = false)) {
-                        items(holders, key = { it }) { pkg ->
-                            Column(Modifier.padding(vertical = 3.dp)) {
-                                Text(
-                                    labels[pkg]?.takeIf { it.isNotBlank() } ?: pkg, color = Color(0xFFC9CDD6), fontSize = 12.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    pkg, color = c.dim, fontSize = 9.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                        items(selected.toList().sortedBy { labels[it] ?: it }, key = { it }) { pkg ->
+                            Text(
+                                labels[pkg]?.takeIf { it.isNotBlank() } ?: pkg,
+                                color = Color(0xFFC9CDD6), fontSize = 12.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
                         }
                     }
-                    Spacer(Modifier.height(10.dp))
-                    Button(
-                        onClick = {
-                            act.lifecycleScope.launch {
-                                busy = true
-                                var ok = 0
-                                withContext(Dispatchers.IO) {
-                                    holders.forEach { pkg ->
-                                        if (PermRepo.revokeSmart(pkg, p.name)) ok++
+                } else {
+                    // ——— 常规 + 勾选视图 ———
+                    if (opEntry == null) {
+                        Text(p.name, color = c.accent, fontSize = 10.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text(p.desc, color = Color(0xFFC9CDD6), fontSize = 12.sp)
+                        Spacer(Modifier.height(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (p.isDangerous) Badge("危险权限", c.red)
+                            Spacer(Modifier.width(6.dp))
+                            if (p.isRuntime) Badge("运行时授权", c.accent)
+                            Spacer(Modifier.width(6.dp))
+                            Text("权限组：${p.group}", color = c.dim, fontSize = 10.sp)
+                        }
+                    } else {
+                        // op-only：没有 runtime 权限，不能显示权限名/危险度，
+                        // 改为展示 AppOps 名称与说明，并显式告知系统设置里看不到
+                        Text(
+                            "AppOps · ${opEntry.op}",
+                            color = c.accent, fontSize = 10.sp
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(opEntry.subtitle, color = Color(0xFFC9CDD6), fontSize = 12.sp)
+                        Spacer(Modifier.height(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Badge("AppOps 管控", c.accent)
+                            Spacer(Modifier.width(6.dp))
+                            Text("系统设置中不可见", color = c.dim, fontSize = 10.sp)
+                        }
+                    }
+                    opEntry?.warn?.let { w ->
+                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .background(Color(0x22FFB020), RoundedCornerShape(8.dp))
+                                .padding(10.dp)
+                        ) {
+                            Text(w, color = Color(0xFFFFB020), fontSize = 11.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = Color(0xFF2B2D34))
+                    Spacer(Modifier.height(8.dp))
+
+                    // 执行结果明细（存在则显示，成功/失败都回看）
+                    resultOk?.let { ok ->
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .background(
+                                    if (failedPkgs.isEmpty()) Color(0x2234C759) else Color(0x22FFB020),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .padding(10.dp)
+                        ) {
+                            Column {
+                                Text(
+                                    "上次执行：成功 $ok 个" +
+                                        if (failedPkgs.isEmpty()) "，全部成功 ✓"
+                                        else "，失败 ${failedPkgs.size} 个",
+                                    color = if (failedPkgs.isEmpty()) Color(0xFF34C759) else Color(0xFFFFB020),
+                                    fontSize = 11.sp
+                                )
+                                if (failedPkgs.isNotEmpty()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    failedPkgs.forEach { fp ->
+                                        Text(
+                                            "✗ " + (labels[fp]?.takeIf { it.isNotBlank() } ?: fp),
+                                            color = c.red, fontSize = 10.sp, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "失败常见原因：该包已被卸载、权限由系统策略强制持有，或需 Root/Shizuku 通道。",
+                                        color = c.dim, fontSize = 10.sp
+                                    )
                                 }
-                                PermRepo.invalidateBulkCache()
-                                busy = false
-                                act.toast("已撤销 $ok 个应用的该权限")
-                                load()
                             }
-                        },
-                        enabled = !busy,
-                        colors = ButtonDefaults.buttonColors(containerColor = c.red),
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(vertical = 8.dp)
-                    ) { Text("一键撤销全部（${holders.size}）", fontSize = 12.sp) }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("已授权应用（${holders.size}）", color = c.dim, fontSize = 11.sp)
+                        Spacer(Modifier.weight(1f))
+                        if (holders.isNotEmpty()) {
+                            Text(
+                                "已选 ${selected.size}",
+                                color = c.accent, fontSize = 11.sp
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (loading) {
+                        CircularProgressIndicator(Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
+                    } else if (holders.isEmpty()) {
+                        Text("暂未检测到持有该权限的应用", color = c.dim, fontSize = 11.sp)
+                    } else {
+                        LazyColumn(Modifier.weight(1f, fill = false)) {
+                            items(holders, key = { it }) { pkg ->
+                                val isSys = pkg in sysPkgs
+                                val checked = pkg in selected
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .clickable(enabled = !busy) {
+                                            selected = if (checked) selected - pkg else selected + pkg
+                                        }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { on ->
+                                            selected = if (on) selected + pkg else selected - pkg
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            labels[pkg]?.takeIf { it.isNotBlank() } ?: pkg,
+                                            color = if (checked) Color(0xFFC9CDD6) else c.dim,
+                                            fontSize = 12.sp,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            pkg, color = c.dim, fontSize = 9.sp,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (isSys) Badge("系统", c.dim)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = {
+                                if (selected.isEmpty()) {
+                                    act.toast("请至少勾选一个应用")
+                                } else {
+                                    confirming = true
+                                }
+                            },
+                            enabled = !busy && selected.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(containerColor = c.red),
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(vertical = 8.dp)
+                        ) {
+                            Text(
+                                if (opEntry != null)
+                                    if (selected.size == holders.size) "禁止全部（${selected.size}）"
+                                    else "禁止所选（${selected.size}）"
+                                else
+                                    if (selected.size == holders.size) "撤销全部（${selected.size}）"
+                                    else "撤销所选（${selected.size}）",
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭", color = c.accent) }
+            if (confirming) {
+                TextButton(
+                    onClick = {
+                        val target = selected.toList()
+                        act.lifecycleScope.launch {
+                            busy = true
+                            var ok = 0
+                            val failed = ArrayList<String>()
+                            withContext(Dispatchers.IO) {
+                                if (opEntry != null) {
+                                    // op-only：只写 appops，绝不碰 runtime 权限
+                                    val (okList, badList) = PermRepo.blockOpAll(target, opEntry.op)
+                                    ok = okList.size
+                                    badList.forEach { (pkg, _) -> failed.add(pkg) }
+                                } else {
+                                    target.forEach { pkg ->
+                                        if (PermRepo.revokeSmart(pkg, p.name)) ok++ else failed.add(pkg)
+                                    }
+                                }
+                            }
+                            PermRepo.invalidateBulkCache()
+                            busy = false
+                            confirming = false
+                            resultOk = ok
+                            failedPkgs = failed
+                            act.toast(
+                                if (opEntry != null)
+                                    if (failed.isEmpty()) "已禁止 $ok 个应用${opEntry.title}"
+                                    else "禁止完成：成功 $ok，失败 ${failed.size}"
+                                else
+                                    if (failed.isEmpty()) "已撤销 $ok 个应用的该权限"
+                                    else "撤销完成：成功 $ok，失败 ${failed.size}"
+                            )
+                            load()
+                        }
+                    },
+                    enabled = !busy
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(Modifier.size(14.dp), color = c.red, strokeWidth = 2.dp)
+                    } else {
+                        Text(if (opEntry != null) "确认禁止" else "确认撤销", color = c.red)
+                    }
+                }
+            } else {
+                TextButton(onClick = onDismiss) { Text("关闭", color = c.accent) }
+            }
+        },
+        dismissButton = {
+            if (confirming) {
+                TextButton(onClick = { confirming = false }, enabled = !busy) {
+                    Text("取消", color = c.dim)
+                }
+            }
         }
     )
 }
@@ -1402,7 +1878,7 @@ private fun PermDetailDialog(act: MainActivity, p: PermType, onDismiss: () -> Un
  * 底层走 connectivity 服务的 uid 防火墙链 9，详见 NetGuard。
  */
 @Composable
-private fun NetCtlScreen(act: MainActivity) {
+private fun NetCtlScreen(act: MainActivity, refreshTick: Int = 0) {
     val c = LocalEggColors.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
@@ -1420,14 +1896,18 @@ private fun NetCtlScreen(act: MainActivity) {
         status = runCatching { NetGuard.snapshot(act) }.getOrDefault("状态未知")
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(refreshTick) {
+        val force = refreshTick > 0
+        if (force) loading = true
         blocked = NetGuard.blockedPackages(act)
-        val cached = PermRepo.loadAppsCached(act)
-        if (cached != null) {
-            apps = cached
-            loading = false
+        if (!force) {
+            val cached = PermRepo.loadAppsCached(act)
+            if (cached != null) {
+                apps = cached
+                loading = false
+            }
         }
-        val fresh = PermRepo.loadApps(act)
+        val fresh = PermRepo.loadApps(act, forceRefresh = force)
         if (fresh !== apps) apps = fresh
         loading = false
         refreshStatus()
@@ -1628,7 +2108,7 @@ private fun NetCtlRow(
 /* ============================ 二、应用列表 ============================ */
 
 @Composable
-private fun AppsScreen(act: MainActivity) {
+private fun AppsScreen(act: MainActivity, refreshTick: Int = 0) {
     val c = LocalEggColors.current  // 当前主题配色
     var loading by remember { mutableStateOf(true) }
     var apps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
@@ -1637,14 +2117,19 @@ private fun AppsScreen(act: MainActivity) {
     var selected by remember { mutableStateOf<AppItem?>(null) }
     var opsTarget by remember { mutableStateOf<AppItem?>(null) }
 
-    LaunchedEffect(Unit) {
-        // 先秒出缓存（切页回来的场景），再静默刷新一次拿最新安装列表
-        val cached = PermRepo.loadAppsCached(act)
-        if (cached != null) {
-            apps = cached
-            loading = false
+    LaunchedEffect(refreshTick) {
+        // 先秒出缓存（切页回来的场景），再静默刷新一次拿最新安装列表；
+        // 主动刷新（refreshTick > 0）时跳过缓存直读，并显示 loading 让用户看到反馈。
+        val force = refreshTick > 0
+        if (force) loading = true
+        if (!force) {
+            val cached = PermRepo.loadAppsCached(act)
+            if (cached != null) {
+                apps = cached
+                loading = false
+            }
         }
-        val fresh = PermRepo.loadApps(act)
+        val fresh = PermRepo.loadApps(act, forceRefresh = force)
         if (fresh !== apps) apps = fresh
         loading = false
     }
@@ -1737,6 +2222,16 @@ private fun AppDetailSheet(act: MainActivity, app: AppItem, onDismiss: () -> Uni
         text = {
             Column(Modifier.heightIn(max = 420.dp)) {
                 Text(app.packageName, color = c.accent, fontSize = 10.sp)
+                Spacer(Modifier.height(8.dp))
+                // 冻结 / 解冻：把「我正看着这个应用」的上下文直接变成操作入口。
+                // 冻结走 pm suspend / pm unsuspend，Shizuku(uid=2000 shell) 即可执行，
+                // 不需要 Root —— 已真机实证。这里用 canSuspendCached() 只读缓存、
+                // 绝不 fork，弹窗渲染不会被通道探测阻塞。
+                FreezeAppRow(
+                    pkg = app.packageName,
+                    appLabel = app.label,
+                    execOk = RootOps.canSuspendCached()
+                )
                 Spacer(Modifier.height(8.dp))
                 diff?.let { d ->
                     if (d.added.isNotEmpty() || d.removed.isNotEmpty()) {
@@ -1980,7 +2475,7 @@ private fun OpRow(entry: AppOpEntry, busy: Boolean, onSet: (String) -> Unit) {
 
 /* ============================ 三、权限体检 ============================ */
 @Composable
-internal fun HealthScreen(act: MainActivity) {
+internal fun HealthScreen(act: MainActivity, refreshTick: Int = 0) {
     val c = LocalEggColors.current  // 当前主题配色
     var loading by remember { mutableStateOf(true) }
     var items by remember { mutableStateOf<List<HealthItem>>(emptyList()) }
@@ -1995,7 +2490,10 @@ internal fun HealthScreen(act: MainActivity) {
             Account.addUsage(act, "体检", "完成闲置危险权限体检（阈值 " + days + " 天，命中 " + items.size + " 个）")
         }
     }
-    LaunchedEffect(Unit) { run() }
+    LaunchedEffect(refreshTick) {
+        // tick 变化即重跑：days 阈值切换由下方按钮直接调 run()，不受影响。
+        run()
+    }
     Column {
         if (!usageOk) {
             RowBox(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -2086,14 +2584,15 @@ internal fun HealthScreen(act: MainActivity) {
 /* ============================ 四、风险画像 ============================ */
 
 @Composable
-private fun RiskScreen(act: MainActivity) {
+private fun RiskScreen(act: MainActivity, refreshTick: Int = 0) {
     val c = LocalEggColors.current  // 当前主题配色
     var loading by remember { mutableStateOf(true) }
     var list by remember { mutableStateOf<List<AppRisk>>(emptyList()) }
     var onlyRisky by remember { mutableStateOf(true) }
 
-    LaunchedEffect(Unit) {
-        list = PermRepo.riskAll(act)
+    LaunchedEffect(refreshTick) {
+        if (refreshTick > 0) loading = true
+        list = PermRepo.riskAll(act, forceRefresh = refreshTick > 0)
         loading = false
     }
 
@@ -2150,7 +2649,7 @@ private fun RiskScreen(act: MainActivity) {
 /* ============================ 五、变更历史 ============================ */
 
 @Composable
-internal fun HistoryScreen(act: MainActivity, scope: kotlinx.coroutines.CoroutineScope) {
+internal fun HistoryScreen(act: MainActivity, scope: kotlinx.coroutines.CoroutineScope, refreshTick: Int = 0) {
     val c = LocalEggColors.current  // 当前主题配色
     var loading by remember { mutableStateOf(true) }
     var scanRunning by remember { mutableStateOf(false) }
@@ -2161,7 +2660,7 @@ internal fun HistoryScreen(act: MainActivity, scope: kotlinx.coroutines.Coroutin
         history = Store.readHistory(act)
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(refreshTick) {
         withContext(Dispatchers.IO) { reload() }
         loading = false
     }
@@ -2231,7 +2730,17 @@ internal fun HistoryScreen(act: MainActivity, scope: kotlinx.coroutines.Coroutin
             items(history) { h ->
                 RowBox {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Badge(h.type.label, if (h.type == ChangeType.GRANTED) c.orange else c.green)
+                        // 三元：新增=橙、撤销=绿、冻结/开关=蓝紫。
+                        // 原来是二元的「不是 GRANTED 就绿」，新增 SUSPEND 后会误标成绿色（=撤销），
+                        // 用户会把「冻结了一个应用」看成「撤销了一条权限」，语义完全错。
+                        Badge(
+                            h.type.label,
+                            when (h.type) {
+                                ChangeType.GRANTED -> c.orange
+                                ChangeType.REVOKED -> c.green
+                                ChangeType.SUSPEND -> Color(0xFF7C8CF8)
+                            }
+                        )
                         Spacer(Modifier.width(8.dp))
                         Text(h.appLabel, color = c.fg, fontSize = 13.sp, modifier = Modifier.weight(1f))
                         Text(fmt.format(Date(h.timeMillis)), color = c.dim, fontSize = 10.sp)

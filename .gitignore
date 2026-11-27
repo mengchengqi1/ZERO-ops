@@ -67,3 +67,13 @@ __pycache__/
 *.pyc
 *.pyo
 .ghtoken
+
+# 本地 token 运维脚本（含凭据写入逻辑，绝不提交）
+tools/set_token.sh
+
+# 本机一次性运维/推送脚本（非项目代码，硬编码了本机 token 路径）
+tools/push_repo.py
+tools/push_dryrun.py
+tools/probe_net.py
+tools/set_token.sh
+tools/verify_eggfw.md.tmp

@@ -27,8 +27,8 @@ android {
         applicationId = "com.twilight.permmanager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "2.0.0"
+        versionCode = 26
+        versionName = "2.0.6"
     }
 
     signingConfigs {
